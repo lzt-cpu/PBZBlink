@@ -18,16 +18,21 @@ const seq134Path = generatedSequences + '/Seq134/Seqs/Seq134.Seq134';
 exports.seq134Path = seq134Path;
 let fullCutscenes;
 
-exports.getFullCutscenes = function getFullCutscenes() {
-    if (fullCutscenes) return fullCutscenes;
-    const known = { name: 'Seq134', path: seq134Path, label: 'Seq134 · 新的约定' };
+exports.getFullCutscenes = function getFullCutscenes(isValid, log) {
+    if (fullCutscenes) {
+        if (storyIndex) for (const clip of fullCutscenes) {
+            if (clip.baseLabel != null) clip.label = clip.baseLabel + mapRecordLabel(clip, storyIndex);
+        }
+        return fullCutscenes;
+    }
+    const known = { name: 'Seq134', path: seq134Path, label: 'Seq134 · 新的约定', preferredMap: duanhunMap };
     const registry = UE.AssetRegistryHelpers.GetAssetRegistry();
     if (!registry || registry.IsLoadingAssets()) return [known];
     const out = $ref(UE.NewArray(UE.AssetData));
     registry.GetAssetsByPath(generatedSequences, out, true, true);
     const entries = $unref(out);
     const roots = new Map();
-    const controlScenes = new Set();
+    const controlScenes = new Map();
     const hunScenes = new Set();
     for (let i = 0; i < entries.Num(); i++) {
         const { PackageName: pkg, AssetName: name, AssetClassPath } = entries.Get(i);
@@ -38,22 +43,76 @@ exports.getFullCutscenes = function getFullCutscenes() {
             if (parts.length === 3 && parts[1] === 'Seqs' && name === scene) {
                 roots.set(scene, { name, path: pkg + '.' + name, label: name });
             } else if (/^cam\d/i.test(parts[1]) && /_Main_Control$/i.test(name)) {
-                controlScenes.add(scene);
+                if (!controlScenes.has(scene)) controlScenes.set(scene, new Set());
+                controlScenes.get(scene).add(parts[1]);
             }
         } else if (AssetClassPath.AssetName === 'AnimSequence' && /[_-]Hun$/i.test(name)) {
             hunScenes.add(scene);
         }
     }
-    fullCutscenes = [known, ...[...roots.values()].filter(clip => clip.name !== 'Seq134' &&
-        controlScenes.has(clip.name) && hunScenes.has(clip.name)).sort((a, b) =>
-        a.name.localeCompare(b.name, undefined, { numeric: true }))];
+    const clips = [...roots.values()].filter(clip => clip.name !== 'Seq134' &&
+        controlScenes.has(clip.name) && hunScenes.has(clip.name));
+    let titles;
+    try { titles = require('./dialogue').getSceneTitles(clips.map(c => c.name), isValid); }
+    catch (error) { log?.('Scene titles unavailable: ' + error); }
+    for (const clip of clips) {
+        const key = clip.name.toLowerCase().replace(/^seq(?:\d+)?-?/, '').replace(/\d+$/, '');
+        const prologue = /^Seq001-(\d+)$/i.exec(clip.name);
+        const title = sceneNames.get(key) || titles?.get(clip.name) ||
+            (prologue ? '序章 · 第' + prologue[1] + '段' : '主角过场 · ' + controlScenes.get(clip.name).size + ' 个镜头');
+        clip.label = clip.name + ' · ' + title;
+    }
+    fullCutscenes = [...clips, known].sort((a, b) =>
+        Number(!/^Seq\d/i.test(a.name)) - Number(!/^Seq\d/i.test(b.name)) ||
+        a.name.localeCompare(b.name, 'en', { numeric: true }));
+    try {
+        const index = storyIndex ?? buildStoryIndex(registry, isValid, log);
+        if (index.directPaths.size) {
+            storyIndex = index;
+            for (const clip of fullCutscenes) {
+                clip.baseLabel = clip.label;
+                clip.label += mapRecordLabel(clip, index);
+            }
+        }
+    } catch (error) { log?.('Story labels unavailable: ' + error); }
     return fullCutscenes;
 };
 
 const duanhunMap = 'PBZ_Duanhun_WP';
-const cutsceneMaps = new Map([[seq134Path, duanhunMap]]);
+const cutsceneMaps = new Map();
+// Exact node asset paths verified in the local flow audit. Disconnected clips
+// use their owning graph's story row for manual replay only.
+const flowMaps = new Map([
+    ['Seq080-2', 'PBZ_Zhengdaodaying_WP', '同图分支', 'BPF_WuLengShuangDeath'],
+    ['Seq081-1', 'PBZ_Zhengdaodaying_WP', '同图分支', 'BPF_JianOuQiangOu_ChuChang'],
+    ['Seq081-2-3', 'PBZ_Zhengdaodaying_WP', '同图分支', 'BPF_JianOuQiangOu_Death'],
+    ['Seqs021-flash001', 'PBZ_Pangzhen_WP', '同图分支', 'BPF_LuJiaoLingDang_JiuGuan'],
+    ['Seq127-1', 'PBZ_Pangzhen_WP', '关卡触发器', 'BPF_FengXueDaoKe_Death'],
+    ['Seq095', 'PBZ_DengDingShanDao_WP', '任务分支', 'BPF_HuangXingZiDeath_2'],
+].map(([name,level,source,graph]) => [
+    packageKey(generatedSequences + '/' + name + '/Seqs/' + name), {level,source,graph},
+]));
+const audit = require('./map-audit');
+function mapRecordLabel(clip, index) {
+    const key = packageKey(clip.path);
+    const direct = index.byPath.get(key) || index.byName.get(mapName(key));
+    if (direct?.size) return direct.size > 1 ? '（多地图）' : '';
+    const maps = audit.lookup(key);
+    if (maps?.length) return maps.length > 1 ? '（多地图）' : '';
+    const flow = flowMaps.get(key);
+    if (flow) return '（' + flow.source + '）';
+    if (clip.path === seq134Path) return '';
+    if (clip.name === 'Seq087' || clip.name === 'Seq-Chuan01') return '（仅候选）';
+    return '（无记录）';
+}
+exports.tickMapAudit = (game, valid, log) => audit.tick(game, valid, log, traceMaps);
+exports.saveMapAudit = audit.flush;
 const mapName = path => String(path || '').split('/').at(-1).split(/[.:]/)[0];
-const isPersistentMap = name => /^PBZ_[^/]+_WP$/i.test(name);
+const isPersistentMap = name => /^PBZ_(?:[^/]+_WP|WP_[^/]+)$/i.test(name);
+function externalActorMap(pkg) {
+    if (!/^\/Game\/__ExternalActors__\//i.test(pkg)) return '';
+    return pkg.split('/').slice(3, -1).find(isPersistentMap) || '';
+}
 
 exports.getPlayerMap = function getPlayerMap(pawn, isValid) {
     if (!isValid(pawn)) return '';
@@ -82,7 +141,9 @@ function getTravelBells(game, isValid) {
 exports.getCutsceneTravelMaps = function getCutsceneTravelMaps(game, isValid, log) {
     const maps = new Map();
     const reachable = new Set();
-    const { manager, bells } = getTravelBells(game, isValid);
+    let manager, bells = [];
+    try { ({ manager, bells } = getTravelBells(game, isValid)); }
+    catch (error) { log('cutscene bell list: ' + error); }
     function addMap(level, displayName) {
         const map = mapName(level);
         if (!map || map === 'None') return;
@@ -125,9 +186,9 @@ exports.getCutsceneTravelMaps = function getCutsceneTravelMaps(game, isValid, lo
     const current = exports.getPlayerMap(player, isValid).toLowerCase();
     return [...maps.values()].map(option => {
         const key = option.map.toLowerCase();
-        if (key === current) return { ...option, label: option.label + '（当前地图）' };
-        if (reachable.has(key)) return option;
-        return { ...option, label: option.label + '（无可用铃铛）' };
+        if (key === current) return { ...option, available: true, label: option.label + '（当前地图）' };
+        if (reachable.has(key)) return { ...option, available: true };
+        return { ...option, available: true, label: option.label + '（直接加载）' };
     }).sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'));
 };
 
@@ -142,11 +203,47 @@ function teleportToBell(game, destination, isValid) {
     save.TeleportTo(destination.level, destination.data.TeleportTransform, destination.id);
 }
 
-exports.travelToCutscene = function travelToCutscene(game, clip, map, isValid, log) {
-    const { manager, bells } = getTravelBells(game, isValid);
-    if (manager.IsInBrokenBellState?.()) throw new Error('当前状态无法使用铃铛传送');
+
+
+exports.travelToCutscene = function travelToCutscene(game, clip, map, isValid, log, streamOnly = false) {
+    let manager, bells = [];
+    if (!streamOnly) {
+        try { ({ manager, bells } = getTravelBells(game, isValid)); }
+        catch (error) { log('cutscene travel bell lookup: ' + error); }
+    }
     const available = bells.filter(bell => bell.map.toLowerCase() === map.toLowerCase());
-    if (!available.length) throw new Error('目标地图没有已解锁且可传送的铃铛');
+    if (!available.length || manager.IsInBrokenBellState?.()) {
+        const registry = UE.AssetRegistryHelpers.GetAssetRegistry();
+        if (!isValid(registry) || registry.IsLoadingAssets()) throw new Error('地图资源索引正在加载');
+        const worlds = getRegisteredWorlds(registry);
+        const matches = new Set();
+        for (let i = 0; i < worlds.Num(); i++) {
+            const { AssetName, PackageName } = worlds.Get(i);
+            if (PackageName.startsWith('/Game/') && AssetName.toLowerCase() === map.toLowerCase())
+                matches.add(PackageName);
+        }
+        const packages = [...matches].filter(pkg => mapName(pkg).toLowerCase() === map.toLowerCase());
+        const mainMaps = packages.filter(pkg => /^\/Game\/Maps\//i.test(pkg));
+        const candidates = mainMaps.length ? mainMaps : packages;
+        if (matches.size > 1) log(clip.name + ' world candidates: ' + [...matches].slice(0, 8).join(', '));
+        // The B01 level blueprint identifies the prologue world even if another folder has a copy.
+        const prologue = candidates.find(pkg => pkg.toLowerCase() === '/game/maps/b01/pbz_wp_zhulinguwu');
+        if (!candidates.length) throw new Error('找不到地图主关卡 ' + map);
+        if (!prologue && candidates.length > 1) throw new Error('存在同名主关卡，无法确定加载路径 ' + map);
+        const path = prologue || candidates[0];
+        if (streamOnly) {
+            const success = $ref(false);
+            const math = UE.KismetMathLibrary;
+            log(clip.name + ' stream in current world -> ' + path);
+            const level = UE.LevelStreamingDynamic.LoadLevelInstance(game, path,
+                math.MakeVector(0, 0, 0), math.MakeRotator(0, 0, 0), success, '', undefined, true);
+            if (!$unref(success) || !isValid(level)) throw new Error('无法流式加载场景，已留在当前地图');
+            return level;
+        }
+        log(clip.name + ' direct OpenLevel -> ' + path);
+        UE.GameplayStatics.OpenLevel(game, path, true, '');
+        return 'direct';
+    }
     let destination;
     if (clip.path === seq134Path && map === duanhunMap) {
         const distance = ({ data }) => {
@@ -160,100 +257,199 @@ exports.travelToCutscene = function travelToCutscene(game, clip, map, isValid, l
     }
     log(clip.name + ' travel: ' + destination.id + ' -> ' + destination.level);
     teleportToBell(game, destination, isValid);
+    return 'bell';
 };
 
 function getRegisteredWorlds(registry) {
+    return registeredAssets(registry, '/Script/Engine', 'World');
+}
+
+function registeredAssets(registry, moduleName, type, derived = false) {
     const worldType = new UE.TopLevelAssetPath();
-    worldType.PackageName = '/Script/Engine';
-    worldType.AssetName = 'World';
+    worldType.PackageName = moduleName;
+    worldType.AssetName = type;
     const out = $ref(UE.NewArray(UE.AssetData));
-    registry.GetAssetsByClass(worldType, out, false);
+    registry.GetAssetsByClass(worldType, out, derived);
     return $unref(out);
 }
 
-function inspectSceneDependencies(sequence, isValid, log) {
+let storyIndex;
+function packageKey(value) {
+    return String(value || '').trim().replace(/^.*?'(?=\/)/, '').split(/[.:'"]/)[0].toLowerCase();
+}
+
+function buildStoryIndex(registry, isValid, log) {
+    const worlds = getRegisteredWorlds(registry);
+    const levels = new Map(), worldPaths = new Map();
+    for (let i = 0; i < worlds.Num(); i++) {
+        const { AssetName: name, PackageName } = worlds.Get(i);
+        if (isPersistentMap(name)) {
+            levels.set(name.toLowerCase(), name);
+            worldPaths.set(packageKey(PackageName), name);
+        }
+    }
+    const byPath = new Map(), byName = new Map(), directPaths = new Set();
+    const tables = registeredAssets(registry, '/Script/Engine', 'DataTable', true);
+    let count = 0;
+    for (let i = 0; i < tables.Num(); i++) {
+        const data = tables.Get(i);
+        const tag = $ref('');
+        try {
+            const tagged = UE.AssetRegistryHelpers.GetTagValue?.(data, 'RowStructure', tag);
+            if (!/FlowPlaySeqDataTableRow/i.test(tagged ? $unref(tag) : '') &&
+                !/(play_?seq|seq.*flow|flow.*seq)/i.test(data.AssetName)) continue;
+            const table = UE.AssetRegistryHelpers.GetAsset(data);
+            if (!isValid(table) || table.RowStruct?.GetName() !== 'FlowPlaySeqDataTableRow') continue;
+            const column = key => UE.DataTableFunctionLibrary.GetDataTableColumnAsString(table, key);
+            const paths = column('SeqFullPath'), names = column('SeqName');
+            const keys = column('SeqKey'), maps = column('LevelName');
+            if ([paths, names, keys].some(col => col.Num() && col.Num() !== maps.Num())) {
+                log('story table column mismatch ' + data.PackageName);
+                continue;
+            }
+            log('story table ' + data.PackageName + ' rows=' + maps.Num());
+            for (let j = 0; j < maps.Num(); j++) {
+                const read = col => j < col.Num() ? packageKey(col.Get(j)) : '';
+                const path = read(paths);
+                const level = mapName(read(maps));
+                const alternate = level.startsWith('pbz_wp_')
+                    ? 'pbz_' + level.slice(7) + '_wp'
+                    : level.replace(/^pbz_(.+)_wp$/, 'pbz_wp_$1');
+                const map = levels.get(level) || levels.get(alternate) || levels.get('pbz_' + level + '_wp');
+                const exact = path.startsWith('/');
+                if (exact) directPaths.add(path);
+                const index = exact ? byPath : byName;
+                const id = exact ? path : [read(names), read(keys), path].find(x => /^seq[\w-]+$/.test(x));
+                if (!id || !map) {
+                    log('story row unresolved ' + (id || read(keys)) + ' level=' + level);
+                    continue;
+                }
+                if (!index.has(id)) index.set(id, new Set());
+                index.get(id).add(map);
+                count++;
+            }
+        } catch (error) {
+            log('story table lookup ' + data.AssetName + ': ' + error);
+        }
+    }
+    log('story map index rows=' + count + ' paths=' + byPath.size + ' names=' + byName.size);
+    return { byPath, byName, levels, worldPaths, directPaths };
+}
+
+function storyMaps(path, isValid, log) {
     const registry = UE.AssetRegistryHelpers.GetAssetRegistry();
     if (!isValid(registry) || registry.IsLoadingAssets()) return [];
+    storyIndex ??= buildStoryIndex(registry, isValid, log);
+    const key = packageKey(path);
+    const rows = storyIndex.byPath.get(key) || storyIndex.byName.get(mapName(key));
+    if (rows) {
+        log(key + ' FlowPlaySeq maps=' + [...rows].join(','));
+        return [...rows];
+    }
+    const cached = audit.lookup(key);
+    if (cached?.length && cached.every(level => storyIndex.levels.has(level.toLowerCase()))) return cached;
+    const flow = flowMaps.get(key);
+    if (flow && storyIndex.levels.has(flow.level.toLowerCase())) {
+        log(key + ' <- ' + flow.graph + ' => ' + flow.level);
+        return [flow.level];
+    }
+    if (cached?.length === 0) return [];
+    const work = traceMaps(path, registry, storyIndex, log);
+    let step = work.next();
+    while (!step.done) step = work.next();
+    return step.value;
+}
+
+function* traceMaps(path, registry, index, log) {
+    const key = packageKey(path);
+    // Follow incoming package references only. Never infer siblings from shared assets.
     const options = new UE.AssetRegistryDependencyOptions();
     options.bIncludeSoftPackageReferences = true;
     options.bIncludeHardPackageReferences = true;
     options.bIncludeGamePackageReferences = true;
-    const packages = new Set();
-    const levelNames = new Set();
-    let hasHunFace = false;
-    const hunFace = /^hun_Face_ControlBoard_/i;
-    function scan(current) {
-        if (!isValid(current) || !isValid(current.MovieScene) || packages.size >= 64) return;
-        const path = UE.KismetSystemLibrary.GetPathName(current).split('.')[0];
-        if (packages.has(path)) return;
-        packages.add(path);
-        const scene = current.MovieScene;
-        function readTracks(tracks) {
-            for (let i = 0; tracks && i < tracks.Num(); i++) {
-                const track = tracks.Get(i);
-                if (!isValid(track)) continue;
-                const type = track.GetClass().GetName();
-                if (type.includes('ControlRigParameterTrack')) {
-                    const rig = track.ControlRig;
-                    if (isValid(rig) && hunFace.test(rig.GetClass().GetName())) hasHunFace = true;
-                    const sections = track.Sections;
-                    for (let j = 0; !hasHunFace && sections && j < sections.Num(); j++) {
-                        const section = sections.Get(j);
-                        const rigClass = isValid(section) ? section.ControlRigClass : undefined;
-                        if (isValid(rigClass) && hunFace.test(rigClass.GetName())) hasHunFace = true;
-                    }
+    const queue = [[path.split('.')[0]]], seen = new Set([key]), result = new Set();
+    const record = (chain, level) => {
+        result.add(level);
+        log('Map reference ' + chain.join(' <- ') + ' => ' + level);
+    };
+    const limit = () => { throw new Error('过场引用过多，请手动选择地图'); };
+    let checked = 0;
+    for (const chain of queue) {
+        yield;
+        const out = $ref(UE.NewArray(UE.BuiltinName));
+        registry.K2_GetReferencers(chain.at(-1), options, out);
+        const list = $unref(out);
+        if ((checked += list.Num()) > 96) limit();
+        for (let i = 0; i < list.Num(); i++) {
+            const pkg = String(list.Get(i)), ref = packageKey(pkg);
+            if (seen.has(ref) || !ref.startsWith('/game/')) continue;
+            seen.add(ref);
+            const next = chain.concat(pkg);
+            const parent = index.byPath.get(ref);
+            if (parent) {
+                for (const level of parent) record(next, level);
+                continue;
+            }
+            const owner = externalActorMap(ref);
+            if (owner) {
+                const level = index.levels.get(owner);
+                if (level) record(next, level);
+                continue;
+            }
+            yield;
+            const assets = $ref(UE.NewArray(UE.AssetData));
+            registry.GetAssetsByPackageName(pkg, assets, true, false);
+            const data = $unref(assets);
+            for (let j = 0; j < data.Num(); j++) {
+                const type = data.Get(j).AssetClassPath.AssetName;
+                if (type === 'World') {
+                    const level = index.levels.get(mapName(ref));
+                    if (level) record(next, level);
                 }
-                if (!/SubTrack|CinematicShotTrack|LevelVisibilityTrack/.test(type)) continue;
-                const sections = track.Sections;
-                for (let j = 0; sections && j < sections.Num(); j++) {
-                    const section = sections.Get(j);
-                    if (!isValid(section) || section.IsActive?.() === false) continue;
-                    if (type.includes('LevelVisibilityTrack')) {
-                        const names = section.GetLevelNames?.();
-                        for (let k = 0; names && k < names.Num(); k++) levelNames.add(names.Get(k));
-                    } else {
-                        scan(section.GetSequence?.() || section.SubSequence);
-                    }
+                if (type === 'LevelSequence' || /FlowAsset$/i.test(type)) {
+                    if (queue.length >= 16) limit();
+                    queue.push(next);
+                    break;
                 }
             }
         }
-        readTracks(scene.Tracks);
-        const bindings = scene.ObjectBindings;
-        for (let i = 0; bindings && i < bindings.Num(); i++) readTracks(bindings.Get(i).Tracks);
     }
-    scan(sequence);
-
-    const nearby = new Set();
-    for (const pkg of packages) {
+    // Direct world dependencies are useful when there is no incoming story link.
+    if (!result.size) {
+        yield;
         const deps = $ref(UE.NewArray(UE.BuiltinName));
-        const refs = $ref(UE.NewArray(UE.BuiltinName));
-        registry.K2_GetDependencies(pkg, options, deps);
-        registry.K2_GetReferencers(pkg, options, refs);
-        for (const out of [deps, refs]) {
-            const list = $unref(out);
-            for (let i = 0; i < list.Num(); i++) nearby.add(list.Get(i));
+        registry.K2_GetDependencies(queue[0][0], options, deps);
+        const list = $unref(deps);
+        if (list.Num() > 512) limit();
+        for (let i = 0; i < list.Num(); i++) {
+            if (i && i % 12 === 0) yield;
+            const pkg = String(list.Get(i)), ref = packageKey(pkg);
+            let level = index.worldPaths?.get(ref) || index.levels.get(externalActorMap(ref));
+            if (!index.worldPaths && index.levels.has(mapName(ref))) {
+                yield;
+                const assets = $ref(UE.NewArray(UE.AssetData));
+                registry.GetAssetsByPackageName(pkg, assets, true, false);
+                const data = $unref(assets);
+                for (let j = 0; j < data.Num(); j++) {
+                    if (data.Get(j).AssetClassPath.AssetName === 'World') level = index.levels.get(mapName(ref));
+                }
+            }
+            if (level) {
+                result.add(level);
+                log('Map dependency ' + key + ' -> ' + ref + ' => ' + level);
+            }
         }
     }
-    const worlds = getRegisteredWorlds(registry);
-    const hits = [];
-    for (let i = 0; i < worlds.Num(); i++) {
-        const { AssetName, PackageName } = worlds.Get(i);
-        if (nearby.has(PackageName) || levelNames.has(AssetName) || levelNames.has(PackageName)) hits.push(PackageName);
-    }
-    log(sequence.GetName() + ' scene dependencies: visibility=' + [...levelNames].join(',') +
-        ' | world candidates=' + hits.slice(0, 24).join(',') + ' | hun face rig=' + hasHunFace);
-    return hits;
+    return [...result];
 }
 
-exports.resolveCutsceneMap = function resolveCutsceneMap(path, isValid, log) {
+exports.resolveCutsceneMap = function resolveCutsceneMap(path, game, isValid, log) {
     if (cutsceneMaps.has(path)) return cutsceneMaps.get(path);
-    const sequence = UE.Object.Load(path);
-    if (!isValid(sequence)) throw new Error('无法加载原版过场');
-    const worlds = inspectSceneDependencies(sequence, isValid, log);
-    const persistentMaps = [...new Set(worlds.map(mapName).filter(isPersistentMap))];
-    if (persistentMaps.length !== 1) return undefined;
-    cutsceneMaps.set(path, persistentMaps[0]);
-    return persistentMaps[0];
+    const maps = storyMaps(path, isValid, log);
+    if (maps.length > 1) throw new Error('剧情关联多个地图，请手动选择：' + maps.join('、'));
+    const level = maps[0] || (path === seq134Path ? duanhunMap : undefined);
+    if (level) cutsceneMaps.set(path, level);
+    return level;
 };
 
 const replayMixParameters = [
@@ -325,13 +521,19 @@ function prepareReplayMusic(path, sound, music, previousMix, isValid, log) {
     }
     try {
         const cues = getReplayMusicCues(path, isValid, log);
-        pending = cues.filter(disableNativeCue).sort((a, b) => a.start - b.start);
+        pending = cues.filter(disableNativeCue).filter(cue => {
+            // Keep this section in the restore set, but never post its mix trigger on replay.
+            if (!/^SFX_Video_Common_Sine20k_VoAndMus$/i.test(cue.name)) return true;
+            log('Replay skipped mix trigger ' + cue.name);
+            return false;
+        }).sort((a, b) => a.start - b.start);
     } catch (error) { log(`Cutscene music setup: ${error}`); }
     if (!sections.size) return undefined;
     for (const cue of pending || []) {
         log(`Cutscene managed audio ${cue.name}: ${Math.round(cue.start)}-${Math.round(cue.end)}ms, native stop at section end=${cue.stopAtEnd}`);
     }
     const playing = new Map();
+    const timeline = pending?.slice() ?? [];
 
     function stopCue(id, cue, fade) {
         if (cue.story && isValid(music) && music.CurPlayingID_Story === id) {
@@ -341,8 +543,32 @@ function prepareReplayMusic(path, sound, music, previousMix, isValid, log) {
         }
     }
 
+    function alignAudio(id, cue, position, force = false) {
+        if ((!force && position - cue.start < 150) || !playing.has(id)) return false;
+        try {
+            if (sound.PBZSeekMsOnPlayingID(cue.event, id, (position - cue.start) / 1000)) return true;
+            log('Cutscene music seek unsupported: ' + cue.name);
+        } catch (error) { log('Cutscene music seek: ' + error); }
+        return false;
+    }
+
     function playCue(cue, position) {
         const listener = sound.CurrentListenerComponent;
+        if (!/^SFX_/i.test(cue.name) && typeof sound.PBZPostEventGlobal === 'function') {
+            let globalId, ended = false;
+            try {
+                globalId = sound.PBZPostEventGlobal(cue.event, () => {
+                    ended = true;
+                    playing.delete(globalId);
+                });
+            } catch (error) { log('Cutscene global music: ' + error); }
+            if (globalId > 0 && !ended) {
+                playing.set(globalId, { ...cue, checkAt: position + 350, secondCheckAt: position + 2000 });
+                alignAudio(globalId, cue, position);
+                log(`Cutscene global music ${cue.name} at ${Math.round(position)}ms: playing ID=${globalId}`);
+                return;
+            }
+        }
         if (isValid(listener)) {
             let listenerId;
             let listenerEnded = false;
@@ -354,6 +580,7 @@ function prepareReplayMusic(path, sound, music, previousMix, isValid, log) {
             } catch (error) { log(`Cutscene listener music ${cue.name}: ${error}`); }
             if (listenerId > 0) {
                 if (!listenerEnded) playing.set(listenerId, { ...cue, checkAt: position + 350, secondCheckAt: position + 2000 });
+                alignAudio(listenerId, cue, position);
                 log(`Cutscene listener music ${cue.name} at ${Math.round(position)}ms: playing ID=${listenerId}`);
                 return;
             }
@@ -364,6 +591,7 @@ function prepareReplayMusic(path, sound, music, previousMix, isValid, log) {
                 const id = music.CurPlayingID_Story;
                 if (id > 0 && music.CurPlayingEvent_Story === cue.event) {
                     playing.set(id, { ...cue, checkAt: position + 350, secondCheckAt: position + 2000, story: true });
+                    alignAudio(id, cue, position);
                     log(`Cutscene story music ${cue.name} at ${Math.round(position)}ms: playing ID=${id}`);
                     return;
                 }
@@ -384,10 +612,35 @@ function prepareReplayMusic(path, sound, music, previousMix, isValid, log) {
             playing.delete(id);
         });
         if (id > 0 && !ended) playing.set(id, { ...cue, checkAt: position + 350, secondCheckAt: position + 2000 });
+        alignAudio(id, cue, position);
         log(`Cutscene global music fallback ${cue.name} at ${Math.round(position)}ms: playing ID=${id}`);
     }
 
     return {
+        setPaused(value) {
+            for (const id of playing.keys()) {
+                try {
+                    if (value) sound.PBZPausePlayingID(id, 0);
+                    else sound.PBZResumePlayingID(id, 0);
+                } catch (error) { log('Cutscene music pause: ' + error); }
+            }
+        },
+        seek(position) {
+            const retained = new Set();
+            for (const [id, cue] of playing) {
+                if (position >= cue.start && position < cue.end && alignAudio(id, cue, position, true)) {
+                    retained.add(cue.section);
+                    cue.checkAt = position + 350;
+                    cue.secondCheckAt = position + 2000;
+                    continue;
+                }
+                playing.delete(id);
+                try { stopCue(id, cue, 0); }
+                catch (error) { log('Cutscene music reset: ' + error); }
+            }
+            pending = timeline.filter(cue => cue.start > position ||
+                (cue.end > position && !retained.has(cue.section)));
+        },
         update(position) {
             if (!isValid(sound) || !Number.isFinite(position)) return;
             for (const [id, cue] of playing) {
@@ -443,11 +696,11 @@ function prepareReplayMusic(path, sound, music, previousMix, isValid, log) {
                 const story = music.CurPlayingEvent_Story;
                 liveMusic = `; game music ${isValid(gameplay) ? gameplay.GetName() : '(none)'}#${music.CurPlayingID_Gameplay}, story music ${isValid(story) ? story.GetName() : '(none)'}#${music.CurPlayingID_Story}`;
             }
-            log(`Seq001-1 camera ${cameraName} at ${Math.round(position)}ms: music ${tracks.join(', ') || '(no active ID)'}${liveMusic}`);
+            log(`${path.split('.').pop()} camera ${cameraName} at ${Math.round(position)}ms: music ${tracks.join(', ') || '(no active ID)'}${liveMusic}`);
         },
-        finish() {
+        finish(fade = 0.15) {
             for (const [id, cue] of playing) {
-                try { stopCue(id, cue, 0.15); }
+                try { stopCue(id, cue, fade); }
                 catch (error) { log(`Cutscene music stop ${id}: ${error}`); }
             }
             playing.clear();
@@ -460,18 +713,112 @@ function prepareReplayMusic(path, sound, music, previousMix, isValid, log) {
     };
 }
 
-exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid, log) {
+let pendingAudioRefresh;
+exports.tickReplayAudio = function tickReplayAudio(pawn, now) {
+    const pending = pendingAudioRefresh;
+    if (!pending || now < pending.at) return;
+    pendingAudioRefresh = undefined;
+    if (pending.pawn === pawn && now < pending.at + 1500) pending.refresh();
+};
+
+function qualifiedTimeMs(time) {
+    const rate = time?.Rate;
+    if (!rate) return undefined;
+    if (!(rate.Numerator > 0 && rate.Denominator > 0)) return undefined;
+    return 1000 * (time.Time.FrameNumber.Value + time.Time.SubFrame) * rate.Denominator / rate.Numerator;
+}
+
+function jumpSequence(player, startMs, durationMs, value, name, log) {
+    const target = startMs + Math.max(0, Math.min(durationMs * value, durationMs - 300));
+    const params = new UE.MovieSceneSequencePlaybackParams();
+    params.PositionType = UE.EMovieScenePositionType.Time;
+    params.Time = target / 1000;
+    params.UpdateMethod = UE.EUpdatePositionMethod.Jump;
+    params.bHasJumped = true;
+    player.SetPlaybackPosition(params);
+    const current = player.GetCurrentTime();
+    if (Math.abs(qualifiedTimeMs(current) - target) > 100) {
+        const rate = player.GetFrameRate();
+        const frames = target * rate.Numerator / (1000 * rate.Denominator);
+        const frame = new UE.FrameTime();
+        const number = new UE.FrameNumber();
+        number.Value = Math.floor(frames);
+        frame.FrameNumber = number;
+        frame.SubFrame = frames - number.Value;
+        params.PositionType = UE.EMovieScenePositionType.Frame;
+        params.Frame = frame;
+        player.SetPlaybackPosition(params);
+        log(name + ' seek retried by frame: ' + number.Value);
+    }
+    return target;
+}
+
+exports.attachNativePlayback = function attachNativePlayback(manager, clip, isValid, log) {
+    const sequence = manager.GetCurrentSequence();
+    const player = manager.ActiveSessionPlayer;
+    if (!isValid(sequence) || !isValid(player) ||
+        sequence.GetName().toLowerCase() !== clip.name.toLowerCase()) return;
+    const id = manager.GetCurrentSequenceSessionId();
+    const startMs = qualifiedTimeMs(player.GetStartTime());
+    const durationMs = qualifiedTimeMs(player.GetEndTime()) - startMs;
+    if (!(durationMs > 0) || (!player.IsPlaying() && !player.IsPaused())) return;
+    let held = false, pausedHere = false, detached = false;
+    function current() {
+        return !detached && isValid(manager) && isValid(player) && manager.IsInSequence() &&
+            manager.GetCurrentSequenceSessionId() === id && manager.ActiveSessionPlayer === player;
+    }
+    function setPaused(value) {
+        if (!current()) throw new Error('原生过场已结束');
+        if (held && !value) throw new Error('已到片尾，请先拖动进度条或回到开头');
+        if (value && player.IsPlaying()) {
+            player.Pause();
+            pausedHere = true;
+        } else if (!value && player.IsPaused()) {
+            player.Play();
+            pausedHere = false;
+        }
+    }
+    log(clip.name + ' attached native timeline duration=' + durationMs);
+    return {
+        native: true, startMs, durationMs, ready: current, loadingStage: () => '',
+        heldAtEnd: () => held, isPaused: () => current() && player.IsPaused(),
+        positionMs: () => current() ? qualifiedTimeMs(player.GetCurrentTime()) : undefined,
+        setPaused,
+        seek(value) {
+            if (!current() || !Number.isFinite(value)) throw new Error('原生过场时间轴不可用');
+            const paused = player.IsPaused();
+            const target = jumpSequence(player, startMs, durationMs, value, clip.name, log);
+            held = false;
+            if (current()) setPaused(paused);
+            return target;
+        },
+        update() {
+            if (!current() || (!player.IsPlaying() && !player.IsPaused())) return false;
+            if (player.IsPlaying() && startMs + durationMs - this.positionMs() <= 120) {
+                setPaused(true);
+                held = true;
+            }
+            return true;
+        },
+        finish() {
+            // The game owns this session. Release only the pause introduced by the mod.
+            if (pausedHere && current() && player.IsPaused()) player.Play();
+            detached = true;
+        },
+    };
+};
+
+exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid, log, fraction = 0, incoming) {
     if (!exports.isGrounded(pawn, isValid)) throw new Error('请等角色站稳后再播放完整过场');
-    const movement = pawn.CharacterMovement;
+    // Keep the floor under the gameplay pawn streamed while the camera is away.
     const landingTransform = pawn.GetTransform();
-    const landingLevel = pawn.GetLevel();
-    const landingMode = movement.MovementMode;
     const sequence = UE.Object.Load(path);
     if (!isValid(sequence)) throw new Error('无法加载原版过场');
     const name = sequence.GetName();
     const subsystems = UE.SubsystemBlueprintLibrary;
     const manager = subsystems.GetWorldSubsystem(game, UE.PBZLevelSequenceManager.StaticClass());
     if (isValid(manager) && manager.IsInSequence()) throw new Error('请等待当前游戏过场结束');
+    pendingAudioRefresh = undefined;
     const sound = subsystems.GetWorldSubsystem(game, UE.PBZSoundFXSubsystem.StaticClass());
     const musicClass = UE.MusicSubsystem?.StaticClass();
     const music = isValid(musicClass) ? subsystems.GetWorldSubsystem(game, musicClass) : undefined;
@@ -480,6 +827,7 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
     settings.bDisableMovementInput = true;
     settings.bDisableLookAtInput = true;
     settings.bHidePlayer = true;
+    settings.bPauseAtEnd = true;
     settings.bHideHud = true;
     settings.FinishCompletionStateOverride = UE.EMovieSceneCompletionModeOverride.ForceRestoreState;
     const outActor = $ref();
@@ -497,23 +845,15 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
     let finished = false;
     let completedQte;
     let lastUpdateTime;
+    let playbackResumed = false;
+    let backgroundOnly = false;
+    let prestreamPaused = false;
+    let streamReadyAt;
 
-    function qualifiedTimeMs(time) {
-        const rate = time?.Rate;
-        if (!rate) return undefined;
-        if (!(rate.Numerator > 0 && rate.Denominator > 0)) return undefined;
-        return 1000 * (time.Time.FrameNumber.Value + time.Time.SubFrame) * rate.Denominator / rate.Numerator;
-    }
 
-    function restoreLanding() {
-        if (!hasStarted || !isValid(pawn) || !isValid(movement) ||
-            !isValid(game) || UE.GameplayStatics.GetPlayerPawn(game, 0) !== pawn || pawn.GetLevel() !== landingLevel) return;
-        if (!pawn.K2_SetActorTransform(landingTransform, false, $ref(), true)) {
-            throw new Error('无法恢复过场播放前的位置');
-        }
-        movement.StopMovementImmediately();
-        if (!movement.IsMovingOnGround()) movement.SetMovementMode(landingMode, 0);
-        log(name + ' restored pre-play location in current map');
+    let watchingDeath = false;
+    function onPawnDeath() {
+        log(name + ' player death during ' + (finished ? 'replay cleanup' : 'replay'));
     }
 
     function releaseStreamingSource() {
@@ -560,18 +900,80 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
         }
     }
 
-    function restoreGameplayAudio() {
-        if (previousSoundState === undefined || !isValid(sound)) return;
-        if (isValid(manager) && manager.IsInSequence() && manager.GetCurrentSequenceSessionId() !== sessionId) return;
-        sound.bInSequence = previousSoundState;
-        if (!hasStarted || previousSoundState) return;
-        try {
-            sound.FadeInAllSoundExceptUI(0.15);
-        } catch (error) { log(`${name} gameplay audio restore: ${error}`); }
+    function refreshSpatialAudio() {
         for (const method of ['OnPlayerRoomChanged', 'UpdateSpatialAudioVolumes', 'UpdateAllAmbState', 'UpdateDistanceRTPCs']) {
             try { sound[method]?.(); }
             catch (error) { log(`${name} gameplay audio ${method}: ${error}`); }
         }
+    }
+
+    function applyConfiguredAudio(skip = new Set(), restorePreset = false) {
+        const controller = UE.GameplayStatics.GetPlayerController(game, 0);
+        const localPlayer = isValid(controller) ? controller.Player : undefined;
+        const settings = isValid(localPlayer) ? localPlayer.GetSharedSettings() : undefined;
+        if (!isValid(settings)) return 0;
+        if (restorePreset) {
+            try {
+                const preset = settings.GetMixingPreset();
+                if (Number.isInteger(preset) && preset >= 0 && preset < UE.EMixingPreset.EMixingPreset_MAX)
+                    sound.SetMixingPreset(preset);
+            } catch (error) { log(name + ' mixing preset: ' + error); }
+        }
+        let count = 0;
+        for (const { field, channel, getter } of replayMixParameters) {
+            if (!channel || skip.has(field)) continue;
+            try {
+                const value = settings[getter]();
+                if (!Number.isFinite(value)) continue;
+                sound.SetAudioVolume(UE.EAudioVolumeType[channel], value);
+                count++;
+            } catch (error) { log(name + ' restore ' + channel + ': ' + error); }
+        }
+        return count;
+    }
+
+    function restoreGameplayAudio(outgoing) {
+        if (previousSoundState === undefined || !isValid(sound)) return;
+        if (isValid(manager) && manager.IsInSequence() && manager.GetCurrentSequenceSessionId() !== sessionId) return;
+        sound.bInSequence = previousSoundState;
+        if (!hasStarted || previousSoundState) return;
+        if (outgoing) {
+            // Reset per-shot voice and mix values without restarting gameplay music.
+            for (const { field, asset, value, useDefault } of previousMix) {
+                if (!isValid(asset)) continue;
+                try {
+                    if (useDefault) UE.AkGameplayStatics.ResetRTPCValue(asset, 0, null);
+                    else UE.AkGameplayStatics.SetRTPCValue(asset, value, 0, null);
+                } catch (error) { log(name + ' switch mix ' + field + ': ' + error); }
+            }
+            outgoing.restore = () => restoreGameplayAudio();
+            outgoing.mix = previousMix;
+            outgoing.music = previousMusic;
+            if (previousMusic && isValid(music)) {
+                try {
+                    const gameplay = music.CurPlayingID_Gameplay;
+                    const story = music.CurPlayingID_Story;
+                    const clearStory = story > 0 && story !== previousMusic.story;
+                    if (gameplay > 0 || clearStory) music.ClearMusic(0, gameplay > 0, clearStory);
+                    log(`${name} audio switch: gameplay=${gameplay}, story=${story}, clearStory=${clearStory}`);
+                } catch (error) { log(name + ' switch music: ' + error); }
+            }
+            return;
+        }
+        try {
+            sound.FadeInAllSoundExceptUI(0.15);
+        } catch (error) { log(`${name} gameplay audio restore: ${error}`); }
+        refreshSpatialAudio();
+        // The camera and listener can still be at the last shot during finalization.
+        pendingAudioRefresh = { pawn, at: Date.now() + 450, refresh() {
+            try {
+                if (!isValid(game) || !isValid(pawn) || !isValid(sound) || sound.bInSequence ||
+                    (isValid(manager) && manager.IsInSequence()) || game.IsLoadingLevel) return;
+                refreshSpatialAudio();
+                const count = applyConfiguredAudio(undefined, true);
+                log(name + ' camera returned, refreshed spatial audio and settings channels: ' + count);
+            } catch (error) { log(name + ' delayed audio refresh: ' + error); }
+        } };
         try {
             if (previousMusic && isValid(music)) {
                 const storyNow = music.CurPlayingID_Story;
@@ -600,29 +1002,23 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
         const needsSettings = replayMixParameters.some(({ channel, field }) => channel && !restoredFields.has(field));
         if (needsSettings) {
             try {
-                const controller = UE.GameplayStatics.GetPlayerController(game, 0);
-                const localPlayer = isValid(controller) ? controller.Player : undefined;
-                const settings = isValid(localPlayer) ? localPlayer.GetSharedSettings() : undefined;
-                if (isValid(settings)) {
-                    for (const { field, channel, getter } of replayMixParameters) {
-                        if (!channel || restoredFields.has(field)) continue;
-                        const value = settings[getter]();
-                        if (!Number.isFinite(value)) continue;
-                        sound.SetAudioVolume(UE.EAudioVolumeType[channel], value);
-                        configured++;
-                    }
-                }
+                configured = applyConfiguredAudio(restoredFields);
             } catch (error) { log(`${name} configured audio restore: ${error}`); }
         }
         log(`${name} restored gameplay mix: ${restoredFields.size}/${previousMix.length} captured parameters, ${configured} settings channels`);
     }
 
-    function finish(reason) {
+    function finish(reason, outgoing) {
         if (finished) return;
         finished = true;
         const reasons = UE.EPBZSequenceFinalizeReason;
         try {
-            if (isValid(player) && player.IsPlaying()) {
+            if (outgoing && sessionId != null && isValid(manager) && isValid(sound) &&
+                manager.GetCurrentSequenceSessionId() === sessionId) {
+                try { sound.SkipSequence(true); }
+                catch (error) { log(name + ' native audio skip: ' + error); }
+            }
+            if (isValid(player) && (player.IsPlaying() || player.IsPaused())) {
                 reason ??= reasons.ExplicitStop;
                 player.Stop();
             } else {
@@ -637,14 +1033,15 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
                 }
             } finally {
                 try {
-                    try { restoreLanding(); }
-                    finally {
-                        try { releaseStreamingSource(); }
-                        finally { if (isValid(actor)) actor.K2_DestroyActor(); }
-                    }
+                    try { releaseStreamingSource(); }
+                    finally { if (isValid(actor)) actor.K2_DestroyActor(); }
                 } finally {
-                    try { managedMusic?.finish(); }
-                    finally { restoreGameplayAudio(); }
+                    if (watchingDeath && isValid(pawn)) {
+                        try { pawn.OnCharacterDie.Remove(onPawnDeath); }
+                        catch (error) { log(name + ' death listener cleanup: ' + error); }
+                    }
+                    try { managedMusic?.finish(outgoing ? 0 : 0.15); }
+                    finally { restoreGameplayAudio(outgoing); }
                 }
             }
         }
@@ -656,8 +1053,46 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
     }
     let cameraConfirmed = false;
     let streamingFailed = false;
+    let startMs, durationMs, initialMs;
+    let userPaused = false;
+    let heldAtEnd = false;
+    let verifySeek;
+    function setPaused(value) {
+        if (finished || !isValid(player)) throw new Error('过场已结束');
+        if (heldAtEnd && !value) throw new Error('已到片尾，请先拖动进度条或回到开头');
+        if (userPaused === value) return;
+        if (playbackResumed) {
+            if (value) player.Pause();
+            else player.Play();
+        }
+        userPaused = value;
+        managedMusic?.setPaused(value);
+        log(name + (value ? ' paused by user' : ' resumed by user'));
+    }
+    function seek(value) {
+        if (finished || !isValid(player) || !(durationMs > 0) || !Number.isFinite(value))
+            throw new Error('过场时间轴不可用');
+        const target = jumpSequence(player, startMs, durationMs, value, name, log);
+        if ((playbackResumed ? userPaused : prestreamPaused) && player.IsPlaying()) player.Pause();
+        if (playbackResumed && !userPaused && player.IsPaused()) player.Play();
+        verifySeek = { target, at: Date.now() + 100 };
+        heldAtEnd = false;
+        managedMusic?.seek(target);
+        if (!playbackResumed) {
+            streamingReported = false;
+            streamReadyAt = undefined;
+        }
+        log(`${name} seek to ${Math.round(target)}ms`);
+        return target;
+    }
     try {
         streamLanding();
+        try {
+            if (pawn.OnCharacterDie) {
+                pawn.OnCharacterDie.Add(onPawnDeath);
+                watchingDeath = true;
+            }
+        } catch (error) { log(name + ' death listener: ' + error); }
         if (isValid(sound)) {
             previousSoundState = sound.bInSequence;
             if (!previousSoundState) previousMix = captureReplayMix(sequence, isValid, log);
@@ -668,6 +1103,11 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
                 story: music.CurPlayingID_Story,
                 initDisabled: music.bDontInitMusic,
             };
+        }
+        if (incoming?.restore) {
+            const captured = new Set(incoming.mix.map(item => item.asset));
+            previousMix = [...incoming.mix, ...previousMix.filter(item => !captured.has(item.asset))];
+            previousMusic = incoming.music ?? previousMusic;
         }
         if (isValid(manager)) {
             const id = manager.BeginSequenceSession(true, sequence, actor);
@@ -690,17 +1130,33 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
             }
         }
         log(`${name} native sequence: id=${sessionId ?? 'none'}, cinematic audio=${isValid(sound) && sound.bInSequence}`);
-        if (name === 'Seq001-1') managedMusic = prepareReplayMusic(path, sound, music, previousMix, isValid, log);
+        managedMusic = prepareReplayMusic(path, sound, music, previousMix, isValid, log);
         hasStarted = true;
+        if (incoming) incoming.restore = undefined;
         player.Play();
+        startMs = qualifiedTimeMs(player.GetStartTime?.()) ?? 0;
+        durationMs = qualifiedTimeMs(player.GetEndTime()) - startMs;
+        initialMs = fraction > 0 ? seek(fraction) : startMs;
     } catch (error) {
         finish(UE.EPBZSequenceFinalizeReason.Abort);
         throw error;
     }
     return {
         usesNativeVoice: sessionId != null,
-        startMs: qualifiedTimeMs(player.GetStartTime?.()) ?? 0,
+        startMs, durationMs, initialMs, seek, setPaused,
+        loadingStage() {
+            if (heldAtEnd) return '';
+            if (backgroundOnly && !streamingReported) return '场景尚未确认就绪，部分背景可能缺失';
+            if (streamingFailed) return '场景加载状态不可用';
+            if (!cameraConfirmed) return '正在等待过场镜头';
+            if (!playbackResumed) return streamReadyAt == null ? '正在加载过场场景' : '正在准备首帧';
+            return !streamingReported && isValid(streamingSource) ? '正在加载当前镜头场景' : '';
+        },
+        ready: () => playbackResumed,
+        isPaused: () => userPaused,
+        heldAtEnd: () => heldAtEnd,
         completeQte() {
+            if (userPaused) return false;
             if (finished || sessionId == null || !isValid(manager) ||
                 manager.GetCurrentSequenceSessionId() !== sessionId || manager.ActiveSessionPlayer !== player) return false;
             const task = manager.QTE;
@@ -719,17 +1175,10 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
             if (!isValid(player) || !isValid(actor)) return false;
             const intervalMs = lastUpdateTime === undefined ? 0 : (elapsed - lastUpdateTime) * 1000;
             lastUpdateTime = elapsed;
-            const playing = player.IsPlaying();
             const position = qualifiedTimeMs(player.GetCurrentTime());
-            if (playing) {
-                managedMusic?.update(position);
-                const remainingMs = qualifiedTimeMs(player.GetEndTime()) - position;
-                // Stop before Sequencer fires OnFinished so the replay uses the same exit as Esc.
-                const stopWindowMs = Math.min(250, Math.max(80, intervalMs * 2));
-                if (remainingMs >= 0 && remainingMs <= stopWindowMs) {
-                    log(`${name} stopping replay explicitly at ${Math.round(remainingMs)}ms before native finish`);
-                    return false;
-                }
+            if (verifySeek && Date.now() >= verifySeek.at) {
+                log(`${name} seek check: target=${Math.round(verifySeek.target)}ms actual=${Math.round(position)}ms paused=${player.IsPaused()}`);
+                verifySeek = undefined;
             }
             const camera = player.GetActiveCameraComponent();
             if (isValid(camera)) {
@@ -737,6 +1186,58 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
                     cameraConfirmed = true;
                     log(name + ' full playback: bound original camera');
                 }
+                if (!playbackResumed && !prestreamPaused) {
+                    player.Pause();
+                    prestreamPaused = true;
+                    log(name + ' paused for scene prestream');
+                }
+                if (!streamingFailed) {
+                    try {
+                        followCamera(camera, position);
+                        if (!streamingReported && isValid(streamingSource) && streamingSource.IsStreamingCompleted()) {
+                            streamingReported = true;
+                            streamReadyAt ??= elapsed + 0.75;
+                            log(name + ' background streaming completed for active camera');
+                        }
+                    } catch (error) {
+                        streamingFailed = true;
+                        log(name + ' background streaming: ' + error);
+                    }
+                }
+            }
+
+            if (!playbackResumed) {
+                if (!cameraConfirmed && elapsed >= 2) throw new Error('当前地图未能绑定过场镜头');
+                // A bound camera can play even when World Partition never reports completion.
+                if (streamReadyAt === undefined && cameraConfirmed && isValid(camera) && elapsed >= 12) {
+                    backgroundOnly = true;
+                    streamReadyAt = elapsed;
+                    log(name + ' camera bound, continuing playback with background streaming pending');
+                }
+                if (streamReadyAt === undefined && elapsed >= 12) throw new Error('过场镜头已失效，请检查目标地图');
+                if (streamReadyAt !== undefined && elapsed >= streamReadyAt) {
+                    playbackResumed = true;
+                    if (!userPaused) player.Play();
+                    log(`${name} prestream wait ended: ${userPaused ? 'paused' : 'playback started'}`);
+                }
+                return true;
+            }
+
+            if (userPaused) {
+                if (player.IsPlaying()) player.Pause();
+                return true;
+            }
+            const playing = player.IsPlaying();
+            const remainingMs = qualifiedTimeMs(player.GetEndTime()) - position;
+            // Hold before native completion. bPauseAtEnd covers a long frame crossing the boundary.
+            if ((playing || player.IsPaused()) && remainingMs <= Math.min(250, Math.max(80, intervalMs * 2))) {
+                setPaused(true);
+                heldAtEnd = true;
+                log(name + ' holding final shot until manual return');
+                return true;
+            }
+            if (playing) managedMusic?.update(position);
+            if (isValid(camera)) {
                 if (!streamingFailed) {
                     try {
                         followCamera(camera, position);
@@ -750,7 +1251,6 @@ exports.startFullCutscene = function startFullCutscene(game, pawn, path, isValid
                     }
                 }
             }
-            if (!cameraConfirmed && elapsed >= 2) throw new Error('当前地图未能绑定过场镜头');
             return elapsed < 2 || playing;
         },
         finish,

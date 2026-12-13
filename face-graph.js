@@ -143,6 +143,62 @@ exports.loadExpression = function loadExpression(path, isValid, allowHeadMotion 
     return { clip, headClass, curves, start: 0, end, nativeHeadMotion };
 };
 
+function syncFaceHair(head, body, isValid, log, cleanup) {
+    const owner = head.GetOwner();
+    const name = obj => isValid(obj) ? obj.GetName() : '-';
+    const hair = /brow|lash|眉|睫/i;
+    let matched = 0;
+    for (const groom of [false, true]) {
+        const type = groom ? UE.GroomComponent : UE.SkeletalMeshComponent;
+        if (!type) continue;
+        const components = owner.K2_GetComponentsByClass(type.StaticClass());
+        for (let i = 0; i < components.Num(); i++) {
+            const part = components.Get(i);
+            if (!isValid(part) || part === head || part === body) continue;
+            const asset = groom ? part.GroomAsset : part.GetSkeletalMeshAsset();
+            const id = name(part) + '/' + name(asset);
+            const parent = part.GetAttachParent();
+            const leader = groom ? undefined : part.LeaderPoseComponent;
+            if (groom || hair.test(id) || parent === head || leader === head) {
+                log('face hair ' + id + ' parent=' + name(parent) + (groom ?
+                    ' binding=' + name(part.BindingAsset) : ' leader=' + name(leader)));
+            }
+            if (!hair.test(id) || !part.IsVisible() || part.bHiddenInGame) continue;
+            matched++;
+            if (groom) {
+                if (parent !== head || part.bIsMainHair || !isValid(part.BindingAsset)) continue;
+                part.ResetSimulation();
+                cleanup.push(() => {
+                    if (isValid(part) && part.GetAttachParent() === head) part.ResetSimulation();
+                });
+                log('face hair simulation reset: ' + id);
+                continue;
+            }
+            if (leader !== head && leader !== body) continue;
+            // Rebuild the follower bone map only when its facial bones exist on this head.
+            let facial = false, compatible = true;
+            const count = part.GetNumBones();
+            for (let j = 0; j < count; j++) {
+                const bone = part.GetBoneName(j);
+                if (/^FACIAL_.*(?:brow|eyelid|lash)/i.test(bone)) facial = true;
+                if (head.GetBoneIndex(bone) < 0 && (body.GetBoneIndex(bone) >= 0 || /^FACIAL_/i.test(bone))) {
+                    compatible = false;
+                    break;
+                }
+            }
+            if (!facial || !compatible) continue;
+            const tick = part.bFollowerShouldTickPose === true;
+            cleanup.push(() => {
+                if (isValid(part) && isValid(leader) && part.LeaderPoseComponent === head)
+                    part.SetLeaderPoseComponent(leader, true, tick);
+            });
+            part.SetLeaderPoseComponent(head, true, tick);
+            log('face hair following animated head: ' + id);
+        }
+    }
+    log('face hair visible brow/lash components: ' + matched);
+}
+
 exports.openFaceGraph = function openFaceGraph(component, mesh, isValid, log, expression) {
     if ((!expression && rejectedHeads.has(component)) || component.bEnableAnimation === false || component.bNoSkeletonUpdate) {
         reportFaceFailure(component, log, 'head animation unavailable');
@@ -176,6 +232,7 @@ exports.openFaceGraph = function openFaceGraph(component, mesh, isValid, log, ex
     const originalClass = initialGraph.GetClass();
     const originalTick = component.IsComponentTickEnabled();
     const originalFollowerTick = component.bFollowerShouldTickPose === true;
+    const hairCleanup = [];
     let graph;
     let montage;
     let prepared = false;
@@ -214,6 +271,10 @@ exports.openFaceGraph = function openFaceGraph(component, mesh, isValid, log, ex
             newCopy.SourceMeshComponent = leader;
             component.SetLeaderPoseComponent(null, true, true);
             component.SetComponentTickEnabled(true);
+            if (expression?.syncFaceHair) {
+                try { syncFaceHair(component, leader, isValid, log, hairCleanup); }
+                catch (error) { log('face hair sync failed: ' + error); }
+            }
             return false;
         }
         if (!isAligned()) {
@@ -265,7 +326,14 @@ exports.openFaceGraph = function openFaceGraph(component, mesh, isValid, log, ex
         const blend = new UE.AlphaBlendArgs();
         blend.BlendTime = 0.012;
         settings.Blend = blend;
-        const next = UE.AnimMontage.CreateSlotAnimationAsDynamicMontage_WithBlendSettings(source.clip, slot, settings, settings, 1, 1, -1);
+        let fadeIn = settings;
+        if (source.faceBlendIn != null) {
+            fadeIn = new UE.MontageBlendSettings();
+            const args = new UE.AlphaBlendArgs();
+            args.BlendTime = source.faceBlendIn;
+            fadeIn.Blend = args;
+        }
+        const next = UE.AnimMontage.CreateSlotAnimationAsDynamicMontage_WithBlendSettings(source.clip, slot, fadeIn, settings, 1, 1, -1);
         if (!isValid(next)) throw new Error('无法创建临时扫视动画');
         source.configureMontage(next);
         if (!(graph.Montage_Play(next, source.playRate, UE.EMontagePlayReturnType.MontageLength, source.start, false) > 0)) {
@@ -341,13 +409,19 @@ exports.openFaceGraph = function openFaceGraph(component, mesh, isValid, log, ex
         try {
             if (isValid(graph) && isValid(montage)) graph.Montage_Stop(0, montage);
         } finally {
-            if (isValid(component)) {
-                try {
-                    if (filtered) resetCurveFilter(component);
-                    if (component.GetAnimInstance() === graph || !isValid(component.GetAnimInstance())) component.SetAnimInstanceClass(originalClass);
-                } finally {
-                    if (isValid(leader) && !isValid(component.LeaderPoseComponent)) component.SetLeaderPoseComponent(leader, true, originalFollowerTick);
-                    component.SetComponentTickEnabled(originalTick);
+            try {
+                if (isValid(component)) {
+                    try {
+                        if (filtered) resetCurveFilter(component);
+                        if (component.GetAnimInstance() === graph || !isValid(component.GetAnimInstance())) component.SetAnimInstanceClass(originalClass);
+                    } finally {
+                        if (isValid(leader) && !isValid(component.LeaderPoseComponent)) component.SetLeaderPoseComponent(leader, true, originalFollowerTick);
+                        component.SetComponentTickEnabled(originalTick);
+                    }
+                }
+            } finally {
+                for (const restore of hairCleanup.splice(0)) {
+                    try { restore(); } catch (error) { log('face hair restore failed: ' + error); }
                 }
             }
         }
@@ -389,6 +463,17 @@ exports.openFaceGraph = function openFaceGraph(component, mesh, isValid, log, ex
     }
 
     return { isAlive, prepare, apply, finish, seek, retarget, blinkWhileTracking, eyeRotations, readFacePose,
+        montagePosition: () => graph.Montage_GetPosition(montage),
+        montageCurves: () => montage.RawCurveData.FloatCurves,
+        montageActive: () => isValid(graph) && isValid(montage) && graph.Montage_IsActive(montage),
+        fadeOutMontage(seconds) {
+            graph.Montage_SetPlayRate(montage, 0);
+            graph.Montage_Resume(montage);
+            graph.Montage_Stop(seconds, montage);
+        },
+        pauseMontage: paused => paused ? graph.Montage_Pause(montage) : graph.Montage_Resume(montage),
+        setMontagePosition: seconds => graph.Montage_SetPosition(montage, seconds),
+        setMontageRate: rate => graph.Montage_SetPlayRate(montage, rate),
         getCurveValue: name => isValid(graph) ? graph.GetCurveValue(name) : undefined,
         isPlaying: () => isValid(graph) && isValid(montage) && graph.Montage_IsPlaying(montage) };
 };

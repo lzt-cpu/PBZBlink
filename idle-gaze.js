@@ -147,9 +147,8 @@ exports.createIdleGaze = function createIdleGaze(findFace, isValid, log) {
             return;
         }
         const elapsed = (now - job.startedAt) / 1000;
-        const changed = Math.hypot(target[0] - job.target[0], target[1] - job.target[1]) >= 0.012 ||
-            (!target.some(Boolean) && job.target.some(Boolean));
-        if (elapsed >= 0.05 && (changed || elapsed >= settings.interval)) {
+        const changed = target[0] !== job.target[0] || target[1] !== job.target[1];
+        if (!job.face.isPlaying() || (elapsed >= 0.05 && (changed || elapsed >= 7))) {
             const pose = trackingPose(job, elapsed);
             const from = pose.position;
             const velocity = pose.velocity.map((rate, index) => {
@@ -158,7 +157,6 @@ exports.createIdleGaze = function createIdleGaze(findFace, isValid, log) {
             });
             job.face.retarget(trackingSource(carrier, from, target, sweep, velocity));
             job = { face: job.face, from, target, sweep, velocity, tracking, requestedAt: now, startedAt: now };
-            if (!changed) log(`eye contact tracking: refreshed after ${settings.interval}s`);
         } else if (elapsed >= job.sweep && !job.target.some(Boolean)) reset();
     }
 
@@ -236,5 +234,6 @@ exports.createIdleGaze = function createIdleGaze(findFace, isValid, log) {
         };
     }
 
-    return { tick, reset, sharedBlinkPose, blinkWithTrackingPose, isActive: () => Boolean(job), getSettings: () => settings, applySettings };
+    return { tick, reset, sharedBlinkPose, blinkWithTrackingPose, isActive: () => Boolean(job), getSettings: () => settings, applySettings,
+        contactTarget: input => trackingTarget(input, settings.amplitude / 100) };
 };

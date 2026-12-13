@@ -183,7 +183,7 @@ function readChannels(section, isValid, note) {
     return channels;
 }
 
-function faceTracks(sequence, isValid, note) {
+function faceTracks(sequence, isValid, note, preferRaw = false) {
     const scene = sequence.MovieScene;
     const bindings = [...items(scene.ObjectBindings)];
     const names = new Map(bindings.map(binding => [guid(binding.ObjectGuid), binding.BindingName]));
@@ -197,7 +197,12 @@ function faceTracks(sequence, isValid, note) {
             const sections = [];
             for (const section of items(track.Sections)) {
                 if (!isValid(section)) continue;
-                const channels = readChannels(section, isValid, note);
+                let channels;
+                if (preferRaw) {
+                    try { channels = parameterCurveData(section, isValid); }
+                    catch (error) { note(String(error)); }
+                }
+                if (!channels?.some(channel => channel.keys.length > 1)) channels = readChannels(section, isValid, note);
                 if (!channels.length) note('no channels by enumeration, type or control name');
                 else if (channels.some(channel => channel.reportedKeys > channel.keys.length)) note('one or more channels have unreadable keys');
                 sections.push({
@@ -216,6 +221,8 @@ function faceTracks(sequence, isValid, note) {
     const rate = scene.TickResolution;
     return { tickRate: { numerator: rate.Numerator, denominator: rate.Denominator }, tracks };
 }
+
+exports.faceTracks = faceTracks;
 
 function shotRanges(sequence, isValid) {
     const shots = [];

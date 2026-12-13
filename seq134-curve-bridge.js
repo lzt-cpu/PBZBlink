@@ -3,16 +3,20 @@
 const UE = require('ue');
 const { getGazeCarrier } = require('./face-graph');
 const clips = {
-    Seq134_cam01_Main: require('./seq134-cam01-data'),
-    Seq134_cam02_Main: require('./seq134-cam02-data'),
-    Seq134_cam06_Main: require('./seq134-cam06-data'),
-    Seq134_cam07_Main: require('./seq134-cam07-data'),
-    Seq134_cam08_Main_Control: require('./seq134-cam08-data'),
-    Seq134_cam09_Main_Control: require('./seq134-cam09-data'),
-    Seq134_cam13_Main_Control: require('./seq134-cam13-data'),
-    Seq134_cam14_Main: require('./seq134-cam14-data'),
+    Seq134_cam01_Main: () => require('./seq134-cam01-data'),
+    Seq134_cam02_Main: () => require('./seq134-cam02-data'),
+    Seq134_cam06_Main: () => require('./seq134-cam06-data'),
+    Seq134_cam07_Main: () => require('./seq134-cam07-data'),
+    Seq134_cam08_Main_Control: () => require('./seq134-cam08-data'),
+    Seq134_cam09_Main_Control: () => require('./seq134-cam09-data'),
+    Seq134_cam13_Main_Control: () => require('./seq134-cam13-data'),
+    Seq134_cam14_Main: () => require('./seq134-cam14-data'),
 };
 exports.seq134ClipNames = Object.keys(clips);
+function durationOf(clip) {
+    return clip.durationMs ?? 1000 * Math.max(...clip.channels.map(channel =>
+        channel.t.length ? channel.t[channel.t.length - 1] : 0)) / clip.tickRate;
+}
 
 function* items(list) {
     if (list) for (let index = 0; index < list.Num(); index++) yield list.Get(index);
@@ -108,11 +112,36 @@ exports.createSeq134CurveBridge = function createSeq134CurveBridge(isValid, log,
     let frameCount;
     let baseline;
     const bakedSources = new Map();
+    let blendIn = 0.2;
+    let blendOut = 0.2;
+    let idleBlend;
+    let fadeEnd;
+
+    function setBlendOut(seconds) {
+        if (Number.isFinite(seconds)) blendOut = Math.round(Math.max(0, Math.min(2, seconds)) * 100) / 100;
+        return blendOut;
+    }
+
+    function fadeOut(now) {
+        if (phase === 'fading') return true;
+        const seconds = idleBlend?.out ?? blendOut;
+        if (!seconds || startedAt === undefined || !face?.isAlive() || !face.montageActive()) return false;
+        face.fadeOutMontage(seconds);
+        fadeEnd = now + seconds * 1000;
+        phase = 'fading';
+        paused = false;
+        return true;
+    }
+
+    function setBlendIn(seconds) {
+        if (Number.isFinite(seconds)) blendIn = Math.round(Math.max(0, Math.min(2, seconds)) * 100) / 100;
+        return blendIn;
+    }
 
     function initialize(now) {
         try {
             const camera = clip.name.split('_')[1];
-            const sequence = UE.Object.Load('/Game/PBZContent/Sequencer/GenerateSequencer/Seq134/' +
+            const sequence = UE.Object.Load(clip.path || '/Game/PBZContent/Sequencer/GenerateSequencer/Seq134/' +
                 camera + '/' + clip.name + '.' + clip.name);
             if (!isValid(sequence) || !isValid(sequence.MovieScene)) throw new Error('sequence unavailable');
             const asset = findFaceTrack(sequence, isValid);
@@ -180,7 +209,7 @@ exports.createSeq134CurveBridge = function createSeq134CurveBridge(isValid, log,
     }
 
     function bakeFrame() {
-        applyControls(clip.tickRate * durationMs * frame / (1000 * frameCount));
+        applyControls((clip.startTick || 0) + clip.tickRate * durationMs * frame / (1000 * frameCount));
         if (!rig.ExecuteEvent?.('Forwards Solve')) throw new Error('face ControlRig solve failed');
         for (const sample of samples) {
             const raw = hierarchy.GetCurveValue(sample.key);
@@ -196,11 +225,16 @@ exports.createSeq134CurveBridge = function createSeq134CurveBridge(isValid, log,
         if (!carrier) throw new Error('native face slot carrier unavailable');
         const start = 0.34;
         const end = 0.54;
-        const active = samples.filter(sample => sample.peak > 0.0001);
+        const gazeName = /^CTRL_expressions_eyeLook(Left|Right|Up|Down)[LR]$/i;
+        const active = samples.filter(sample => sample.peak > 0.0001 || gazeName.test(sample.key.Name));
+        const eyes = [];
         if (!active.length) throw new Error('face ControlRig produced no active curves');
         const curves = UE.NewArray(UE.BuiltinName);
         const raw = new UE.RawCurveTracks();
         for (const { key, values } of active) {
+            const direction = gazeName.exec(key.Name)?.[1];
+            if (direction) eyes.push({ index: raw.FloatCurves.Num(), name: key.Name,
+                axis: /up|down/i.test(direction) ? 1 : 0, sign: /left|up/i.test(direction) ? -1 : 1 });
             curves.Add(key.Name);
             const curve = new UE.FloatCurve();
             curve.CurveName = key.Name;
@@ -222,29 +256,90 @@ exports.createSeq134CurveBridge = function createSeq134CurveBridge(isValid, log,
         const probe = active.sort((a, b) => b.peak - a.peak).slice(0, 3).map(sample => sample.key.Name);
         probe.push('CTRL_expressions_jawOpen');
         return {
-            ...carrier, curves, start, end, playRate: (end - start) * 1000 / durationMs,
-            probe,
+            ...carrier, curves, start, end, syncFaceHair: true,
+            get faceBlendIn() { return idleBlend?.in ?? blendIn; },
+            playRate: (end - start) * 1000 / durationMs,
+            probe, eyes, originalCurve: index => raw.FloatCurves.Get(index),
             configureMontage(montage) { montage.RawCurveData = raw; },
         };
     }
 
-    function play(now, name) {
-        clip = clips[name];
-        if (!clip) throw new Error('找不到 Seq134 镜头数据');
-        durationMs = 1000 * Math.max(...clip.channels.map(channel =>
-            channel.t.length ? channel.t[channel.t.length - 1] : 0)) / clip.tickRate;
+    let fraction = 0;
+    let speed = 1;
+    let paused = false;
+
+    function setPaused(name, value) {
+        if (phase === 'idle' || phase === 'fading' || clip.name !== name) throw new Error('请先播放所选表情');
+        if (paused === value) return;
+        if (startedAt !== undefined) {
+            if (!face?.isAlive() || !face.montageActive()) throw new Error('表情播放已结束');
+            face.pauseMontage(value);
+        }
+        paused = value;
+    }
+
+    function adjust(name, position, rate) {
+        if (phase === 'idle' || phase === 'fading' || clip.name !== name) return false;
+        if (position != null) fraction = Math.max(0, Math.min(0.999, position));
+        if (rate != null) speed = Math.max(0.1, Math.min(4, rate));
+        if (startedAt !== undefined && face?.isAlive() && face.montageActive()) {
+            if (position != null) face.setMontagePosition(source.start + fraction * (source.end - source.start));
+            if (rate != null) face.setMontageRate(source.playRate * speed);
+        }
+        return true;
+    }
+
+    function play(now, name, extracted, position = 0, rate = 1, blend) {
+        idleBlend = blend;
+        clip = extracted || clips[name]?.();
+        if (!clip) throw new Error('找不到镜头数据');
+        durationMs = durationOf(clip);
+        if (!(durationMs > 0)) throw new Error('表情时长无效');
         frameCount = Math.ceil(durationMs * 0.03);
         source = bakedSources.get(name);
         startedAt = undefined;
+        paused = false;
         if (source) {
             phase = 'ready';
         } else if (!initialize(now)) {
-            throw new Error('Seq134 face ControlRig unavailable');
+            throw new Error('主角面部 ControlRig 不可用');
         }
+        adjust(name, position, rate);
+    }
+
+    let lastEyes, eyeTime;
+    function trackEyes(now, target, speed) {
+        if (startedAt === undefined || !face?.isAlive() || !face.montageActive()) return;
+        if (!target && !lastEyes) return;
+        if (target && lastEyes && now - eyeTime < 33) return;
+        const weight = lastEyes ? 1 - Math.exp(-(now - eyeTime) * speed / 6500) : 1;
+        const pose = target?.map((v, i) => lastEyes ? lastEyes[i] + (v - lastEyes[i]) * weight : v);
+        if (pose && lastEyes && Math.hypot(pose[0]-lastEyes[0], pose[1]-lastEyes[1]) < 0.001) return;
+        const tracks = face.montageCurves();
+        for (const eye of source.eyes) {
+            if (!pose) {
+                tracks.Set(eye.index, source.originalCurve(eye.index));
+                continue;
+            }
+            const curve = new UE.FloatCurve();
+            curve.CurveName = eye.name;
+            const data = new UE.RichCurve();
+            const point = new UE.RichCurveKey();
+            point.Time = source.start;
+            point.Value = Math.max(0, pose[eye.axis] * eye.sign);
+            data.Keys.Add(point);
+            curve.FloatCurve = data;
+            tracks.Set(eye.index, curve);
+        }
+        lastEyes = pose;
+        eyeTime = now;
     }
 
     function stop() {
+        lastEyes = undefined;
+        idleBlend = undefined;
         phase = 'idle';
+        paused = false;
         if (face) face.finish();
         face = undefined;
     }
@@ -252,6 +347,7 @@ exports.createSeq134CurveBridge = function createSeq134CurveBridge(isValid, log,
     function update(now) {
         try {
             if (phase === 'idle') return false;
+            if (phase === 'fading') return now < fadeEnd && face.isAlive();
             if (phase === 'initializing') {
                 if (now < readyAt) return true;
                 finalize(now);
@@ -275,10 +371,15 @@ exports.createSeq134CurveBridge = function createSeq134CurveBridge(isValid, log,
                 baseline = face.readFacePose();
                 face.apply(0);
                 startedAt = now;
+                adjust(clip.name, fraction, speed);
+                if (paused) face.pauseMontage(true);
                 nextReport = now + 300;
                 return true;
             }
-            if (!face.isAlive() || !face.isPlaying() || now - startedAt >= durationMs) return false;
+            if (!face.isAlive() || !(paused ? face.montageActive() : face.isPlaying())) return false;
+            fraction = Math.max(0, (face.montagePosition() - source.start) / (source.end - source.start));
+            if (fraction >= 1) { fraction = 1; return fadeOut(now); }
+            if (paused) return true;
             if (now >= nextReport) {
                 nextReport = now + 1000;
                 const current = face.readFacePose();
@@ -294,5 +395,11 @@ exports.createSeq134CurveBridge = function createSeq134CurveBridge(isValid, log,
         }
     }
 
-    return { play, update, stop, elapsed: now => startedAt === undefined ? undefined : now - startedAt };
+    return { play, update, stop, adjust, setPaused, trackEyes, isPaused: () => paused,
+        fadeOut, isFading: () => phase === 'fading',
+        setBlendOut, getBlendOut: () => blendOut,
+        setBlendIn, getBlendIn: () => blendIn,
+        duration: item => durationOf(item.extracted || clips[item.name]()),
+        position: name => phase !== 'idle' && phase !== 'fading' && clip.name === name ? fraction : undefined,
+        elapsed: () => phase === 'idle' || startedAt === undefined ? undefined : fraction * durationMs };
 };

@@ -6,8 +6,10 @@ const refreshMs = 750;
 
 exports.createAvatarLod = function createAvatarLod(isValid, log) {
     let pawn;
-    let requested;
-    let headOnly = false;
+    const look = require('./actor-look').createLook(isValid, log, () => pawn);
+    const settings = require('./avatar-settings').createSettings(look, log);
+    let requested = settings.state.level ?? undefined;
+    let headOnly = settings.state.headOnly;
     let nextRefresh = 0;
     let refreshError;
     const overrides = new Map();
@@ -99,6 +101,7 @@ exports.createAvatarLod = function createAvatarLod(isValid, log) {
             head: head?.component.GetPredictedLODLevel?.(),
             body: body?.component.GetPredictedLODLevel?.(),
             applied: overrides.size > 0,
+            notice: settings.notice(),
         };
     }
 
@@ -112,15 +115,19 @@ exports.createAvatarLod = function createAvatarLod(isValid, log) {
         requested = level;
         headOnly = onlyHead;
         if (requested !== undefined) reconcile(snapshot);
+        settings.setLod(requested, headOnly);
         nextRefresh = Date.now() + refreshMs;
     }
 
     function tick(nextPawn, now) {
         if (nextPawn !== pawn) {
+            look.reset();
             resetOverrides();
             pawn = nextPawn;
+            settings.queue(now);
             nextRefresh = 0;
         }
+        if (isValid(pawn)) settings.restore(now);
         if (requested === undefined || now < nextRefresh) return;
         nextRefresh = now + refreshMs;
         try {
@@ -133,5 +140,5 @@ exports.createAvatarLod = function createAvatarLod(isValid, log) {
         }
     }
 
-    return { read, set, tick, stop: resetOverrides };
+    return { read, set, tick, look: settings.look, stop() { look.reset(); resetOverrides(); } };
 };

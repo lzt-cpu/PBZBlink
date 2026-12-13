@@ -39,6 +39,31 @@ function getDialogueIndex(isValid) {
     return lines;
 }
 
+// Read existing localization rows only. Opening a picker must not load sequence assets.
+exports.getSceneTitles = function getSceneTitles(names, isValid) {
+    const index = getDialogueIndex(isValid);
+    const titles = new Map();
+    const lookup = new Map(names.map(name => [name.toLowerCase().replace(/_/g, '-'), name]));
+    for (const line of new Set(index?.values())) {
+        const text = String(line.text || '').replace(/<[^>]*>/g, '').trim();
+        if (!/[一-龥]/.test(text)) continue;
+        for (const source of [line.key, line.audioName]) {
+            const match = String(source).match(/(?:^|[^a-z0-9])(seq\d+(?:[-_]battle[-_](?:start|fail|ok)|-\d+|[-_]mask)?)(?=$|[^a-z0-9])/i);
+            if (!match) continue;
+            const id = match[1].toLowerCase().replace(/_/g, '-');
+            const suffix = source.slice(match.index + match[0].length).match(/^_(\d+)(?:_|$)/);
+            const name = (suffix && lookup.get(id + '-' + suffix[1])) || lookup.get(id);
+            if (!name) continue;
+            const title = /(?:^|[_-])(?:title|name)(?:$|[_-])/i.test(source);
+            if (!title && (!line.audioName || titles.has(name))) continue;
+            const phrase = text.split(/[，。！？、…\r\n]/).find(s => s.trim().length >= 3)?.trim();
+            if (title && text.length <= 16) titles.set(name, text);
+            else if (phrase && !titles.has(name)) titles.set(name, '「' + (phrase.length > 12 ? phrase.slice(0, 12) + '…' : phrase) + '」');
+        }
+    }
+    return titles;
+};
+
 function findDialogueLine(index, path) {
     return index?.get(lineKey(assetName(path)));
 }
@@ -191,7 +216,9 @@ function readCutsceneTimeline(path, isValid, log) {
                             lateAudio.add(`${sequence.GetName()} ${kind} ${name} @${start.toFixed(2)}-${end.toFixed(2)}s${routing}`);
                         }
                         if (!media) nativeVoices.push({ key: lineKey(name), start, end });
-                        if (auditEyeShot && ak && /^(?:Mus_Prologue_Seq001_1|SFX_Video_Seq001_1_S05)$/i.test(name)) {
+                        if (ak && (/^(?:Play_)?(?:Mus|Music|BGM)_/i.test(name) ||
+                            /^SFX_Video_Common_Sine20k_VoAndMus$/i.test(name) ||
+                            (auditEyeShot && /^SFX_Video_Seq001_1_S05$/i.test(name)))) {
                             music.push({ section, event: clip, name, start: start * 1000, end: end * 1000,
                                 stopAtEnd: section.StopAtSectionEnd === true });
                         }
@@ -301,6 +328,11 @@ exports.startDialogue = function startDialogue(game, player, dialogue, isValid, 
                 const id = audio.PBZPostEventGlobalWithDuration(dialogue.event, onEnd);
                 if (id > 0) {
                     playback.stopVoice = () => { if (isValid(audio)) audio.PBZStopPlayingID(id, 0.03); };
+                    playback.pauseVoice = value => {
+                        if (!isValid(audio) || playback.voiceEnded) return;
+                        if (value) audio.PBZPausePlayingID(id, 0);
+                        else audio.PBZResumePlayingID(id, 0);
+                    };
                     playback.checkVoiceAt = Date.now() + 350;
                     playback.checkVoice = () => {
                         if (playback.voiceEnded) {
